@@ -1013,6 +1013,19 @@
                 <p class="text-xs mt-1" style="color: var(--ink-soft);">Baja los PDF de las obras finalistas, ordenados por nivel y área, con un índice.csv (escuela, curso, autores y votos). Sirve para armar el cuadernillo.</p>
               </div>
 
+              <div class="pt-4 border-t" style="border-color: var(--gray-light);">
+                <div class="flex flex-wrap items-center gap-2">
+                  <input type="text" x-model="zipEscuela" placeholder="N° de escuela (ej.: 73)" class="text-sm border rounded px-2 py-1" style="width: 11rem;" @keydown.enter="descargarZipEscuela()">
+                  <button class="btn-ghost text-sm" @click="descargarZipEscuela()" :disabled="exportandoZip">
+                    <span x-text="exportandoZip ? zipProgreso : '📦 Descargar obras de una escuela (ZIP)'"></span>
+                  </button>
+                </div>
+                <label class="text-xs mt-1 flex items-center gap-1" style="color: var(--ink-soft);">
+                  <input type="checkbox" x-model="zipInclCorreccion"> Incluir también las obras con corrección pedida (si tienen PDF)
+                </label>
+                <p class="text-xs mt-1" style="color: var(--ink-soft);">Baja los PDF de todas las obras aprobadas de esa escuela, ordenados por nivel, curso y título, con un índice.csv (curso, autores, estado). Sirve para armar el cuadernillo de la escuela.</p>
+              </div>
+
               <p x-show="informeMsg" x-text="informeMsg" class="text-sm font-bold" style="color: var(--green);"></p>
             </div>
 
@@ -1341,6 +1354,8 @@ function app() {
     exportandoCsv: false,
     exportandoZip: false,
     zipProgreso: '',
+    zipEscuela: '',
+    zipInclCorreccion: false,
 
     // Se ejecuta solo al cargar la página. Prioridad:
     //   1) ?escuela=TOKEN en la URL (intención explícita: enlace/QR)
@@ -1766,6 +1781,74 @@ function app() {
         document.body.appendChild(a); a.click(); a.remove();
         setTimeout(() => URL.revokeObjectURL(a.href), 10000);
         this.informeMsg = 'ZIP descargado — ' + (obras.length - fallidas.length) + ' de ' + obras.length + ' PDF.' +
+          (fallidas.length ? ' No se pudieron bajar: ' + fallidas.join(', ') + '.' : '');
+      } catch (e) {
+        this.informeError = 'No se pudo armar el ZIP: ' + (e && e.message ? e.message : e);
+      } finally {
+        this.exportandoZip = false;
+        this.zipProgreso = '';
+      }
+    },
+
+    async descargarZipEscuela() {
+      if (typeof JSZip === 'undefined') { this.informeError = 'No se pudo cargar la librería de ZIP.'; return; }
+      const num = String(this.zipEscuela || '').replace(/\D/g, '').replace(/^0+/, '');
+      this.informeError = '';
+      this.informeMsg = '';
+      if (!num) { this.informeError = 'Escribí el número de la escuela (por ejemplo, 73).'; return; }
+      this.exportandoZip = true;
+      this.zipProgreso = 'Buscando la escuela…';
+      try {
+        const { data: escs, error: e0 } = await supabaseClient.from('escuelas').select('id,nombre,area');
+        if (e0) throw e0;
+        const re = new RegExp('(^|[^0-9])0*' + num + '([^0-9]|$)');
+        const encontradas = (escs || []).filter((e) => re.test(String(e.nombre || '')));
+        if (!encontradas.length) { this.informeError = 'No encontré ninguna escuela con el número ' + num + '.'; return; }
+        const ids = encontradas.map((e) => e.id);
+        const nombreEsc = encontradas.map((e) => e.nombre).join(' / ');
+        this.zipProgreso = 'Buscando obras…';
+        const estados = this.zipInclCorreccion ? ['aprobada', 'correccion_solicitada'] : ['aprobada'];
+        const { data, error } = await supabaseClient
+          .from('producciones')
+          .select('id,titulo,nivel,curso_division,estado,pdf_path,escuelas!producciones_escuela_id_fkey(nombre,area),autores(nombre,apellido,seudonimo)')
+          .in('escuela_id', ids)
+          .in('estado', estados)
+          .not('pdf_path', 'is', null);
+        if (error) throw error;
+        const obras = (data || []).slice().sort((x, y) =>
+          String(x.nivel).localeCompare(String(y.nivel)) ||
+          String(x.curso_division || '').localeCompare(String(y.curso_division || ''), 'es', { numeric: true }) ||
+          String(x.titulo || '').localeCompare(String(y.titulo || ''), 'es'));
+        if (!obras.length) { this.informeError = 'La escuela ' + nombreEsc + ' no tiene obras con PDF para descargar.'; return; }
+        const limpiar = (t) => String(t || '').replace(/[^\w\sáéíóúüñÁÉÍÓÚÜÑ.-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
+        const esc = (v) => {
+          const t = String(v === null || v === undefined ? '' : v);
+          return /[",\n\r;]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+        };
+        const zip = new JSZip();
+        const indice = [['orden', 'nivel', 'area', 'escuela', 'curso', 'titulo', 'autores', 'estado', 'archivo'].join(',')];
+        const fallidas = [];
+        for (let i = 0; i < obras.length; i++) {
+          const o = obras[i];
+          this.zipProgreso = 'Descargando ' + (i + 1) + ' de ' + obras.length + '…';
+          const { data: blob, error: e2 } = await supabaseClient.storage.from('obras').download(o.pdf_path || (o.id + '.pdf'));
+          if (e2 || !blob) { fallidas.push(o.titulo); continue; }
+          const esc_ = o.escuelas || {};
+          const nivelNum = String(o.nivel).replace('nivel_', '');
+          const nombre = String(i + 1).padStart(3, '0') + ' - N' + nivelNum + ' - ' + limpiar(o.curso_division) + ' - ' + limpiar(o.titulo) + '.pdf';
+          zip.file(nombre, blob);
+          const autores = (o.autores || []).map((a) => ((a.nombre || '') + ' ' + (a.apellido || '')).trim() + (a.seudonimo ? ' (' + a.seudonimo + ')' : '')).join('; ');
+          indice.push([i + 1, 'Nivel ' + nivelNum, 'Área ' + (esc_.area || '?'), esc_.nombre, o.curso_division, o.titulo, autores, o.estado, nombre].map(esc).join(','));
+        }
+        zip.file('indice.csv', '\ufeff' + indice.join('\r\n'));
+        this.zipProgreso = 'Armando el ZIP…';
+        const out = await zip.generateAsync({ type: 'blob' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(out);
+        a.download = 'obras_' + limpiar(nombreEsc).replace(/\s+/g, '_') + '_producciones_colectivas_2026.zip';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        this.informeMsg = 'ZIP de ' + nombreEsc + ' descargado — ' + (obras.length - fallidas.length) + ' de ' + obras.length + ' PDF.' +
           (fallidas.length ? ' No se pudieron bajar: ' + fallidas.join(', ') + '.' : '');
       } catch (e) {
         this.informeError = 'No se pudo armar el ZIP: ' + (e && e.message ? e.message : e);
